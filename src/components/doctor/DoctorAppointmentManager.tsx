@@ -1,6 +1,8 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
+import Link from "next/link";
+import { isVideoCallEligible } from "@/lib/consultation";
 
 interface Appointment {
   id: string;
@@ -135,7 +137,7 @@ export default function DoctorAppointmentManager({
             const isConfirmed = apt.status === "CONFIRMED";
             const isCompleted = apt.status === "COMPLETED";
             const isRejected = apt.status === "REJECTED";
-            const isCancelled = apt.status === "CANCELLED";
+            const canJoinVideo = isVideoCallEligible(apt);
 
             return (
               <div key={apt.id} className="py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
@@ -169,7 +171,7 @@ export default function DoctorAppointmentManager({
                   )}
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {isPending && (
                     <>
                       <button
@@ -187,6 +189,26 @@ export default function DoctorAppointmentManager({
                         Decline
                       </button>
                     </>
+                  )}
+
+                  {canJoinVideo && (
+                    <Link
+                      href={`/consultation/${apt.id}`}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-[#16C9E8] via-[#398BF2] to-[#9560F5] px-3.5 py-1.5 text-xs font-bold text-white shadow-[0_6px_20px_rgba(57,139,242,.25)] transition hover:opacity-95"
+                    >
+                      <svg
+                        className="h-3.5 w-3.5"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth={2}
+                        aria-hidden="true"
+                      >
+                        <rect x="2" y="6" width="14" height="12" rx="2" />
+                        <path d="m16 10 6-3v10l-6-3z" />
+                      </svg>
+                      <span>Join Video Call</span>
+                    </Link>
                   )}
 
                   {isConfirmed && (
