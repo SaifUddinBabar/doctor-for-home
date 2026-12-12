@@ -140,7 +140,13 @@ export default function VideoConsultationRoom({
   const [hasAudioTrack, setHasAudioTrack] = useState(false);
   const [hasVideoTrack, setHasVideoTrack] = useState(false);
   const [localSpeaking, setLocalSpeaking] = useState(false);
+  const [localAudioLevel, setLocalAudioLevel] = useState(0);
   const [remoteSpeaking, setRemoteSpeaking] = useState(false);
+  const [microphones, setMicrophones] = useState<MediaDeviceInfo[]>([]);
+  const [selectedMicId, setSelectedMicId] = useState("");
+  const [hardwareMutedNotice, setHardwareMutedNotice] = useState<string | null>(
+    null
+  );
 
   const [remoteConnected, setRemoteConnected] = useState(false);
   const [remoteHasVideo, setRemoteHasVideo] = useState(false);
@@ -231,6 +237,9 @@ export default function VideoConsultationRoom({
     localAudioRef.current = null;
     if (audioTrack) {
       try {
+        const mediaTrack = audioTrack.getMediaStreamTrack();
+        mediaTrack.onmute = null;
+        mediaTrack.onunmute = null;
         audioTrack.stop();
         audioTrack.close();
       } catch {}
@@ -272,7 +281,11 @@ export default function VideoConsultationRoom({
     setRemoteHasAudio(false);
     setAudioBlocked(false);
     setLocalSpeaking(false);
+    setLocalAudioLevel(0);
     setRemoteSpeaking(false);
+    setMicrophones([]);
+    setSelectedMicId("");
+    setHardwareMutedNotice(null);
     setConnectionState("DISCONNECTED");
   }, []);
 
@@ -280,6 +293,7 @@ export default function VideoConsultationRoom({
   useEffect(() => {
     if (phase !== "connected") {
       setLocalSpeaking(false);
+      setLocalAudioLevel(0);
       setRemoteSpeaking(false);
       return;
     }
@@ -292,6 +306,7 @@ export default function VideoConsultationRoom({
         remoteHasAudio && remoteUserRef.current?.audioTrack
           ? remoteUserRef.current.audioTrack.getVolumeLevel()
           : 0;
+      setLocalAudioLevel(localLevel);
       setLocalSpeaking(localLevel > 0.04);
       setRemoteSpeaking(remoteLevel > 0.04);
     }, 250);
@@ -538,10 +553,10 @@ export default function VideoConsultationRoom({
 
         // Subscribe to any remote participants who already published before/during join
         for (const existingUser of client.remoteUsers) {
-          if (existingUser.hasVideo) {
+          if (existingUser.hasVideo && !existingUser.videoTrack) {
             await subscribeAndPlay(existingUser, "video");
           }
-          if (existingUser.hasAudio) {
+          if (existingUser.hasAudio && !existingUser.audioTrack) {
             await subscribeAndPlay(existingUser, "audio");
           }
         }
@@ -578,6 +593,34 @@ export default function VideoConsultationRoom({
           setHasAudioTrack(true);
           setMicEnabled(true);
           tracksToPublish.push(audioResult.value);
+
+          try {
+            const mediaTrack = audioResult.value.getMediaStreamTrack();
+            const activeDeviceId = mediaTrack.getSettings?.().deviceId || "";
+            if (mediaTrack.muted) {
+              setHardwareMutedNotice(
+                "Your microphone input is muted by your device or OS. Check your hardware mute key or switch microphone input below."
+              );
+            }
+            mediaTrack.onmute = () => {
+              if (!cancelled && seq === sessionSeqRef.current) {
+                setHardwareMutedNotice(
+                  "Your microphone input is muted by your device or OS. Check your hardware mute key or switch microphone input below."
+                );
+              }
+            };
+            mediaTrack.onunmute = () => {
+              if (!cancelled && seq === sessionSeqRef.current) {
+                setHardwareMutedNotice(null);
+              }
+            };
+
+            const mics = await AgoraRTC.getMicrophones(true);
+            if (!cancelled && seq === sessionSeqRef.current && mics.length > 0) {
+              setMicrophones(mics);
+              setSelectedMicId(activeDeviceId || mics[0].deviceId);
+            }
+          } catch {}
         } else {
           setHasAudioTrack(false);
           setMicEnabled(false);
@@ -637,6 +680,19 @@ export default function VideoConsultationRoom({
       setMicEnabled(next);
     } catch {
       setNoticeMessage("Could not update microphone state.");
+    }
+  };
+
+  const handleMicrophoneChange = async (deviceId: string) => {
+    const track = localAudioRef.current;
+    setSelectedMicId(deviceId);
+    if (!track || !deviceId) return;
+    try {
+      await track.setDevice(deviceId);
+      setHardwareMutedNotice(null);
+      setNoticeMessage("Microphone input switched.");
+    } catch {
+      setNoticeMessage("Unable to switch microphone device.");
     }
   };
 
@@ -864,6 +920,16 @@ export default function VideoConsultationRoom({
                 Enable Audio
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Hardware / OS Microphone Muted Notice */}
+        {hardwareMutedNotice && phase !== "error" && phase !== "ended" && (
+          <div
+            role="alert"
+            className="mt-4 rounded-2xl border border-rose-400/40 bg-rose-500/15 px-4 py-3 text-xs font-medium text-rose-200"
+          >
+            {hardwareMutedNotice}
           </div>
         )}
 
@@ -1119,7 +1185,45 @@ export default function VideoConsultationRoom({
                     <span>
                       {micEnabled && hasAudioTrack ? "Mic On" : "Mic Off"}
                     </span>
+                    {micEnabled && hasAudioTrack && (
+                      <span
+                        aria-hidden="true"
+                        className="ml-1 inline-flex h-2 w-8 overflow-hidden rounded-full bg-white/10"
+                      >
+                        <span
+                          className="h-full bg-[#24D6A0] transition-all duration-150"
+                          style={{
+                            width: `${Math.min(100, Math.round(localAudioLevel * 220))}%`,
+                          }}
+                        />
+                      </span>
+                    )}
                   </button>
+
+                  {/* Microphone Device Selector */}
+                  {microphones.length > 0 && hasAudioTrack && (
+                    <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs text-[#CBD5E5]">
+                      <span className="sr-only">Select microphone</span>
+                      <select
+                        aria-label="Select microphone"
+                        value={selectedMicId}
+                        onChange={(e) => {
+                          void handleMicrophoneChange(e.target.value);
+                        }}
+                        className="max-w-[150px] truncate bg-transparent text-xs font-semibold text-white outline-none sm:max-w-[190px]"
+                      >
+                        {microphones.map((mic, index) => (
+                          <option
+                            key={mic.deviceId || index}
+                            value={mic.deviceId}
+                            className="bg-[#0E1733] text-white"
+                          >
+                            {mic.label || `Microphone ${index + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
 
                   {/* Camera Toggle */}
                   <button
