@@ -135,8 +135,12 @@ export default function VideoConsultationRoom({
 
   const [micEnabled, setMicEnabled] = useState(true);
   const [camEnabled, setCamEnabled] = useState(true);
+  const [speakerEnabled, setSpeakerEnabled] = useState(true);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [hasAudioTrack, setHasAudioTrack] = useState(false);
   const [hasVideoTrack, setHasVideoTrack] = useState(false);
+  const [localSpeaking, setLocalSpeaking] = useState(false);
+  const [remoteSpeaking, setRemoteSpeaking] = useState(false);
 
   const [remoteConnected, setRemoteConnected] = useState(false);
   const [remoteHasVideo, setRemoteHasVideo] = useState(false);
@@ -153,6 +157,7 @@ export default function VideoConsultationRoom({
   const localAudioRef = useRef<IMicrophoneAudioTrack | null>(null);
   const localVideoTrackRef = useRef<ICameraVideoTrack | null>(null);
   const remoteUserRef = useRef<IAgoraRTCRemoteUser | null>(null);
+  const speakerEnabledRef = useRef(true);
   const sessionSeqRef = useRef(0);
   const cleanupPromiseRef = useRef<Promise<void>>(Promise.resolve());
 
@@ -265,8 +270,48 @@ export default function VideoConsultationRoom({
     setRemoteConnected(false);
     setRemoteHasVideo(false);
     setRemoteHasAudio(false);
+    setAudioBlocked(false);
+    setLocalSpeaking(false);
+    setRemoteSpeaking(false);
     setConnectionState("DISCONNECTED");
   }, []);
+
+  // Poll audio volume levels while connected to indicate active speech
+  useEffect(() => {
+    if (phase !== "connected") {
+      setLocalSpeaking(false);
+      setRemoteSpeaking(false);
+      return;
+    }
+    const timer = setInterval(() => {
+      const localLevel =
+        micEnabled && localAudioRef.current
+          ? localAudioRef.current.getVolumeLevel()
+          : 0;
+      const remoteLevel =
+        remoteHasAudio && remoteUserRef.current?.audioTrack
+          ? remoteUserRef.current.audioTrack.getVolumeLevel()
+          : 0;
+      setLocalSpeaking(localLevel > 0.04);
+      setRemoteSpeaking(remoteLevel > 0.04);
+    }, 250);
+    return () => clearInterval(timer);
+  }, [phase, micEnabled, remoteHasAudio]);
+
+  // Ensure remote audio plays when remoteHasAudio becomes true and speaker is enabled
+  useEffect(() => {
+    const audioTrack = remoteUserRef.current?.audioTrack;
+    if (audioTrack && remoteHasAudio) {
+      try {
+        audioTrack.setVolume(speakerEnabled ? 100 : 0);
+        if (speakerEnabled && !audioTrack.isPlaying) {
+          audioTrack.play();
+        }
+      } catch {
+        setAudioBlocked(true);
+      }
+    }
+  }, [remoteHasAudio, remoteConnected, speakerEnabled, phase]);
 
   // Ensure local video plays whenever track & container are mounted
   useEffect(() => {
@@ -327,11 +372,53 @@ export default function VideoConsultationRoom({
         // 2. Dynamically load Agora Web SDK on the client only
         const AgoraRTC = (await import("agora-rtc-sdk-ng")).default;
         AgoraRTC.setLogLevel(3);
+        AgoraRTC.onAutoplayFailed = () => {
+          if (!cancelled && seq === sessionSeqRef.current) {
+            setAudioBlocked(true);
+          }
+        };
 
         if (cancelled || seq !== sessionSeqRef.current) return;
 
         const client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
         clientRef.current = client;
+
+        const subscribeAndPlay = async (
+          user: IAgoraRTCRemoteUser,
+          mediaType: "audio" | "video"
+        ) => {
+          if (cancelled || seq !== sessionSeqRef.current) return;
+          try {
+            await client.subscribe(user, mediaType);
+            if (cancelled || seq !== sessionSeqRef.current) return;
+
+            remoteUserRef.current = user;
+            setRemoteConnected(true);
+            setRemoteLeftNotice(null);
+
+            if (mediaType === "video") {
+              setRemoteHasVideo(true);
+              if (remoteVideoRef.current) {
+                user.videoTrack?.play(remoteVideoRef.current);
+              }
+            }
+            if (mediaType === "audio") {
+              setRemoteHasAudio(true);
+              if (user.audioTrack) {
+                user.audioTrack.setVolume(speakerEnabledRef.current ? 100 : 0);
+                try {
+                  user.audioTrack.play();
+                } catch {
+                  setAudioBlocked(true);
+                }
+              }
+            }
+          } catch {
+            setNoticeMessage(
+              "Having trouble receiving participant media. Retrying..."
+            );
+          }
+        };
 
         client.on(
           "connection-state-change",
@@ -378,12 +465,16 @@ export default function VideoConsultationRoom({
           setRemoteLeftNotice(null);
         });
 
-        client.on("user-left", (_user, reason) => {
+        client.on("user-left", (user, reason) => {
           if (cancelled || seq !== sessionSeqRef.current) return;
+          if (remoteUserRef.current && remoteUserRef.current.uid !== user.uid) {
+            return;
+          }
           remoteUserRef.current = null;
           setRemoteConnected(false);
           setRemoteHasVideo(false);
           setRemoteHasAudio(false);
+          setRemoteSpeaking(false);
           setRemoteLeftNotice(
             reason === "Quit"
               ? `${otherParticipantName} has left the consultation.`
@@ -392,39 +483,22 @@ export default function VideoConsultationRoom({
         });
 
         client.on("user-published", async (user, mediaType) => {
-          if (cancelled || seq !== sessionSeqRef.current) return;
-          try {
-            await client.subscribe(user, mediaType);
-            if (cancelled || seq !== sessionSeqRef.current) return;
-
-            remoteUserRef.current = user;
-            setRemoteConnected(true);
-            setRemoteLeftNotice(null);
-
-            if (mediaType === "video") {
-              setRemoteHasVideo(true);
-              if (remoteVideoRef.current) {
-                user.videoTrack?.play(remoteVideoRef.current);
-              }
-            }
-            if (mediaType === "audio") {
-              setRemoteHasAudio(true);
-              user.audioTrack?.play();
-            }
-          } catch {
-            setNoticeMessage(
-              "Having trouble receiving participant media. Retrying..."
-            );
+          if (mediaType === "audio" || mediaType === "video") {
+            await subscribeAndPlay(user, mediaType);
           }
         });
 
-        client.on("user-unpublished", (_user, mediaType) => {
+        client.on("user-unpublished", (user, mediaType) => {
           if (cancelled || seq !== sessionSeqRef.current) return;
+          if (remoteUserRef.current && remoteUserRef.current.uid !== user.uid) {
+            return;
+          }
           if (mediaType === "video") {
             setRemoteHasVideo(false);
           }
           if (mediaType === "audio") {
             setRemoteHasAudio(false);
+            setRemoteSpeaking(false);
           }
         });
 
@@ -462,9 +536,23 @@ export default function VideoConsultationRoom({
           return;
         }
 
+        // Subscribe to any remote participants who already published before/during join
+        for (const existingUser of client.remoteUsers) {
+          if (existingUser.hasVideo) {
+            await subscribeAndPlay(existingUser, "video");
+          }
+          if (existingUser.hasAudio) {
+            await subscribeAndPlay(existingUser, "audio");
+          }
+        }
+
         // 4. Acquire microphone & camera independently so one denial doesn't crash the whole call
         const [audioResult, videoResult] = await Promise.allSettled([
-          AgoraRTC.createMicrophoneAudioTrack(),
+          AgoraRTC.createMicrophoneAudioTrack({
+            AEC: true,
+            ANS: true,
+            AGC: true,
+          }),
           AgoraRTC.createCameraVideoTrack(),
         ]);
 
@@ -561,6 +649,43 @@ export default function VideoConsultationRoom({
       setCamEnabled(next);
     } catch {
       setNoticeMessage("Could not update camera state.");
+    }
+  };
+
+  const toggleSpeaker = () => {
+    const next = !speakerEnabled;
+    speakerEnabledRef.current = next;
+    setSpeakerEnabled(next);
+    const audioTrack = remoteUserRef.current?.audioTrack;
+    if (audioTrack) {
+      try {
+        audioTrack.setVolume(next ? 100 : 0);
+        if (next) {
+          audioTrack.play();
+          setAudioBlocked(false);
+        }
+      } catch {
+        if (next) setAudioBlocked(true);
+      }
+    } else if (next) {
+      setAudioBlocked(false);
+    }
+  };
+
+  const enableBlockedAudio = () => {
+    speakerEnabledRef.current = true;
+    setSpeakerEnabled(true);
+    setAudioBlocked(false);
+    const audioTrack = remoteUserRef.current?.audioTrack;
+    if (audioTrack) {
+      try {
+        audioTrack.setVolume(100);
+        audioTrack.play();
+      } catch {
+        setNoticeMessage(
+          "Please check your browser or system speaker settings and click Enable Audio again."
+        );
+      }
     }
   };
 
@@ -710,6 +835,33 @@ export default function VideoConsultationRoom({
                 className="shrink-0 rounded-xl border border-amber-400/40 bg-amber-500/20 px-3.5 py-2 font-bold text-amber-200 transition hover:bg-amber-500/30"
               >
                 Retry Devices
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Autoplay Blocked Banner (requires user click to unlock browser audio) */}
+        {audioBlocked && phase !== "error" && phase !== "ended" && (
+          <div
+            role="alert"
+            className="mt-4 rounded-2xl border border-amber-400/50 bg-amber-500/15 p-4 text-xs text-amber-100 shadow-lg"
+          >
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <p className="font-bold text-amber-300">
+                  Browser Audio Playback Blocked
+                </p>
+                <p className="mt-0.5 text-amber-100/90">
+                  Your browser paused incoming audio until you interact with the
+                  page. Click Enable Audio to hear {otherParticipantName}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={enableBlockedAudio}
+                className="shrink-0 rounded-xl bg-gradient-to-r from-[#16C9E8] to-[#398BF2] px-4 py-2 font-bold text-white shadow transition hover:opacity-95"
+              >
+                Enable Audio
               </button>
             </div>
           </div>
@@ -867,6 +1019,11 @@ export default function VideoConsultationRoom({
                         Muted
                       </span>
                     )}
+                    {remoteConnected && remoteHasAudio && remoteSpeaking && (
+                      <span className="rounded-full bg-[#24D6A0]/20 px-2 py-0.5 text-[10px] font-bold text-[#24D6A0]">
+                        Speaking
+                      </span>
+                    )}
                   </div>
 
                   {/* Local Self-View Preview (Responsive PiP across Mobile, Tablet, Laptop, Desktop) */}
@@ -894,11 +1051,15 @@ export default function VideoConsultationRoom({
                         <span className="truncate font-semibold text-white">
                           You ({currentUserRole})
                         </span>
-                        {!micEnabled && (
+                        {!micEnabled || !hasAudioTrack ? (
                           <span className="ml-1 shrink-0 font-bold text-rose-300">
                             Muted
                           </span>
-                        )}
+                        ) : localSpeaking ? (
+                          <span className="ml-1 shrink-0 font-bold text-[#24D6A0]">
+                            Mic Active
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                   </div>
@@ -999,6 +1160,52 @@ export default function VideoConsultationRoom({
                     )}
                     <span>
                       {camEnabled && hasVideoTrack ? "Camera On" : "Camera Off"}
+                    </span>
+                  </button>
+
+                  {/* Speaker On/Off (also unlocks browser audio autoplay on click) */}
+                  <button
+                    type="button"
+                    onClick={toggleSpeaker}
+                    disabled={phase === "initializing"}
+                    aria-pressed={!speakerEnabled}
+                    className={`inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-bold transition disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm ${
+                      speakerEnabled && !audioBlocked
+                        ? "border-white/15 bg-white/5 text-white hover:bg-white/10"
+                        : "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                    }`}
+                  >
+                    {speakerEnabled && !audioBlocked ? (
+                      <svg
+                        className="h-4 w-4"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth={2}
+                        aria-hidden="true"
+                      >
+                        <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14" />
+                      </svg>
+                    ) : (
+                      <svg
+                        className="h-4 w-4"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth={2}
+                        aria-hidden="true"
+                      >
+                        <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+                        <path d="m22 9-6 6M16 9l6 6" />
+                      </svg>
+                    )}
+                    <span>
+                      {audioBlocked
+                        ? "Enable Audio"
+                        : speakerEnabled
+                          ? "Speaker On"
+                          : "Speaker Off"}
                     </span>
                   </button>
 
